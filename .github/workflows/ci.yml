@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - master
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Vet and test with race detector
+        run: |
+          go vet ./...
+          go test -race -count=1 -v ./...
+
+  docker-smoke:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t eea-postfix:ci .
+
+      - name: Verify non-root read-only container
+        run: |
+          set -euo pipefail
+          IMAGE_USER="$(docker inspect --format '{{.Config.User}}' eea-postfix:ci)"
+          test "$IMAGE_USER" = "65532:65532"
+
+          CONTAINER_ID="$(docker run -d --rm \
+            --user 65532:65532 \
+            --read-only \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            -p 127.0.0.1:2525:2525 \
+            -e MTP_HOST=smoke.local \
+            -e MTP_ALLOWED_NETWORKS=0.0.0.0/0,::/0 \
+            eea-postfix:ci)"
+          trap 'docker rm -f "$CONTAINER_ID" >/dev/null 2>&1 || true' EXIT
+
+          python3 - <<'EOF'
+          import smtplib
+          import time
+
+          last_err = None
+          for _ in range(30):
+              try:
+                  with smtplib.SMTP("127.0.0.1", 2525, timeout=5) as s:
+                      code, msg = s.ehlo("client.local")
+                      assert code == 250, f"unexpected EHLO code {code}: {msg}"
+                      assert s.has_extn("size"), "missing SIZE extension"
+                      last_err = None
+                      break
+              except Exception as exc:
+                  last_err = exc
+                  time.sleep(0.2)
+          if last_err is not None:
+              raise SystemExit(f"SMTP smoke test failed: {last_err}")
+          EOF
