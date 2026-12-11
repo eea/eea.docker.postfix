@@ -1,20 +1,26 @@
-FROM rockylinux:9
+FROM golang:1.24-alpine AS builder
 
-MAINTAINER "European Environment Agency (EEA): IDM2 A-Team" <eea-edw-a-team-alerts@googlegroups.com>
+WORKDIR /src
 
-EXPOSE 25
+COPY go.mod ./
+COPY cmd ./cmd
+COPY internal ./internal
 
-VOLUME ["/var/log", "/var/spool/postfix"]
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/smtprelay ./cmd/smtprelay
 
-RUN yum updateinfo -y && \
-    yum update -y glibc && \
-    yum install -y epel-release && \
-    yum install -y supervisor python3 postfix cyrus-sasl cyrus-sasl-plain s-nail python3-pip && \
-    yum clean all
+FROM scratch
 
-COPY supervisord.conf /etc/supervisord.d/supervisord.conf
+LABEL org.opencontainers.image.authors="European Environment Agency (EEA): IDM2 A-Team <eea-edw-a-team-alerts@googlegroups.com>" \
+      org.opencontainers.image.source="https://github.com/eea/eea.docker.postfix" \
+      org.opencontainers.image.description="Minimal non-root SMTP smart-host relay"
 
-COPY docker-setup.sh /docker-setup.sh
-RUN chmod +x /docker-setup.sh
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder /out/smtprelay /smtprelay
 
-ENTRYPOINT ["/usr/bin/supervisord", "-c", "/etc/supervisord.d/supervisord.conf"]
+ENV MTP_LISTEN_PORT=2525
+
+USER 65532:65532
+
+EXPOSE 2525
+
+ENTRYPOINT ["/smtprelay"]
